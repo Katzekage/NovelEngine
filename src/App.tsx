@@ -1,324 +1,196 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { EditorContent, useEditor } from "@tiptap/react";
-import StarterKit from "@tiptap/starter-kit";
-import type { Chapter, Novel } from "./types";
+import type { Novel, NovelDetails } from "./types";
+import { Cover, errorMessage } from "./common";
+import NovelForm from "./NovelForm";
+import ChapterEditor from "./ChapterEditor";
+import Reader from "./Reader";
 
-const FAST = "qwen3.5:4b";
-const QUALITY = "qwen3.5:9b";
 const api = window.novelEngine;
 
-function message(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
-}
+type Screen = "library" | "create" | "project" | "edit" | "writer" | "reader";
+const themes = [
+  { id: "dark", label: "Dark" },
+  { id: "white", label: "White" },
+  { id: "frost-light", label: "Frost light" },
+  { id: "frost-dark", label: "Frost dark" },
+  { id: "frost-white", label: "Frost white" },
+] as const;
+type Theme = typeof themes[number]["id"];
 
-function App() {
+export default function App() {
   const [novels, setNovels] = useState<Novel[]>([]);
+  const [screen, setScreen] = useState<Screen>("library");
   const [novelId, setNovelId] = useState<string | null>(null);
   const [chapterId, setChapterId] = useState<string | null>(null);
-  const [newTitle, setNewTitle] = useState("");
   const [search, setSearch] = useState("");
+  const [sort, setSort] = useState("newest");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [libraryPath, setLibraryPath] = useState("");
-
-  const refresh = useCallback(async () => {
-    const library = await api.list();
-    setNovels(library.novels);
-  }, []);
+  const [theme, setTheme] = useState<Theme>("dark");
+  const [settings, setSettings] = useState(false);
+  const [fullscreen, setFullscreen] = useState(true);
+  const refresh = useCallback(async () => setNovels((await api.list()).novels), []);
 
   useEffect(() => {
     if (!api) {
-      setError("Open Novel Engine with the desktop command, not in a browser.");
+      setError("Open Novel Engine with npm run desktop, not in a browser.");
       setLoading(false);
       return;
     }
     Promise.all([refresh(), api.libraryPath()])
       .then(([, path]) => setLibraryPath(path))
-      .catch((err) => setError(message(err)))
+      .catch((err) => setError(errorMessage(err)))
       .finally(() => setLoading(false));
   }, [refresh]);
 
   useEffect(() => {
-    const beforeUnload = (event: BeforeUnloadEvent) => {
-      if (dirty || busy) {
+    try {
+      const saved = localStorage.getItem("novel-engine-theme");
+      if (saved && themes.some((item) => item.id === saved)) setTheme(saved as Theme);
+      else if (saved) setError(`Unknown saved theme "${saved}". Using Dark.`);
+    } catch (err) { setError(`Could not load appearance settings: ${errorMessage(err)}`); }
+    if (!api) return;
+    const unsubscribe = api.onFullScreen(setFullscreen);
+    api.isFullScreen().then(setFullscreen).catch((err) => setError(`Could not check full-screen mode: ${errorMessage(err)}`));
+    return unsubscribe;
+  }, []);
+
+  function changeTheme(value: Theme) {
+    try {
+      localStorage.setItem("novel-engine-theme", value);
+      setTheme(value);
+    } catch (err) { setError(`Could not save appearance settings: ${errorMessage(err)}`); }
+  }
+
+  async function toggleFullscreen() {
+    try { await api.setFullScreen(!fullscreen); }
+    catch (err) { setError(`Could not change full-screen mode: ${errorMessage(err)}`); }
+  }
+
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (event.key === "F11" && !event.repeat) {
         event.preventDefault();
-        event.returnValue = "";
+        void api.setFullScreen(!fullscreen).catch((err) => setError(`Could not change full-screen mode: ${errorMessage(err)}`));
       }
     };
-    window.addEventListener("beforeunload", beforeUnload);
-    return () => window.removeEventListener("beforeunload", beforeUnload);
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [fullscreen]);
+
+  useEffect(() => {
+    const handler = (event: BeforeUnloadEvent) => {
+      if (dirty || busy) { event.preventDefault(); event.returnValue = ""; }
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
   }, [dirty, busy]);
 
   const novel = novels.find((item) => item.id === novelId);
   const chapter = novel?.chapters.find((item) => item.id === chapterId);
-  const filtered = useMemo(() => novels.filter((item) => item.title.toLowerCase().includes(search.toLowerCase())), [novels, search]);
+  const filtered = useMemo(() => {
+    const result = novels.filter((item) => item.title.toLowerCase().includes(search.toLowerCase()));
+    return result.sort((a, b) => sort === "title-asc" ? a.title.localeCompare(b.title)
+      : sort === "title-desc" ? b.title.localeCompare(a.title)
+      : sort === "oldest" ? a.createdAt.localeCompare(b.createdAt)
+      : b.createdAt.localeCompare(a.createdAt));
+  }, [novels, search, sort]);
 
-  function leaveEditor() {
-    if (busy) {
-      setError("Wait for the current save or generation to finish before switching chapters.");
-      return false;
-    }
-    if (dirty && !window.confirm("Discard unsaved chapter changes?")) return false;
+  function navigate(next: Screen) {
+    if (busy) { setError("Wait for the current operation to finish first."); return false; }
+    if (dirty && !window.confirm("Discard unsaved changes?")) return false;
+    setDirty(false);
+    setError("");
+    setScreen(next);
     return true;
   }
 
-  async function createNovel(event: React.FormEvent) {
-    event.preventDefault();
-    if (!leaveEditor()) return;
+  async function saveNovel(details: NovelDetails) {
+    setBusy(true);
+    setError("");
     try {
-      setError("");
-      const created = await api.createNovel(newTitle);
-      setNewTitle("");
+      const saved = screen === "edit" && novel
+        ? await api.updateNovel(novel.id, details) : await api.createNovel(details);
       await refresh();
+      setNovelId(saved.id);
       setDirty(false);
-      setNovelId(created.id);
-      setChapterId(null);
-    } catch (err) { setError(message(err)); }
+      setScreen("project");
+    } catch (err) { setError(`Could not save project: ${errorMessage(err)}`); }
+    finally { setBusy(false); }
   }
 
   async function createChapter() {
-    if (!novel || !leaveEditor()) return;
+    if (!novel || !navigate("project")) return;
+    setBusy(true);
     try {
-      setError("");
       const created = await api.createChapter(novel.id);
       await refresh();
-      setDirty(false);
       setChapterId(created.id);
-    } catch (err) { setError(message(err)); }
+      setScreen("writer");
+    } catch (err) { setError(`Could not create chapter: ${errorMessage(err)}`); }
+    finally { setBusy(false); }
   }
 
   async function deleteNovel() {
-    if (!novel || !window.confirm(`Permanently delete "${novel.title}" and all its chapters?`) || !leaveEditor()) return;
+    if (!novel || !window.confirm(`Permanently delete "${novel.title}" and all its chapters?`)) return;
+    setBusy(true);
     try {
       await api.deleteNovel(novel.id);
-      setDirty(false);
+      await refresh();
       setNovelId(null);
-      setChapterId(null);
+      setScreen("library");
+    } catch (err) { setError(`Could not delete project: ${errorMessage(err)}`); }
+    finally { setBusy(false); }
+  }
+
+  async function deleteChapter(id: string) {
+    if (!novel || !window.confirm("Permanently delete this chapter?")) return;
+    setBusy(true);
+    try {
+      await api.deleteChapter(novel.id, id);
       await refresh();
-    } catch (err) { setError(message(err)); }
+    } catch (err) { setError(`Could not delete chapter: ${errorMessage(err)}`); }
+    finally { setBusy(false); }
   }
 
-  async function deleteChapter() {
-    if (!novel || !chapter || !window.confirm(`Permanently delete "${chapter.title}"?`) || !leaveEditor()) return;
-    try {
-      await api.deleteChapter(novel.id, chapter.id);
-      setDirty(false);
-      setChapterId(null);
-      await refresh();
-    } catch (err) { setError(message(err)); }
-  }
-
-  return (
-    <div className="app">
-      <aside className="sidebar">
-        <div className="brand"><div className="brand-icon">N</div><div><strong>Novel Engine</strong><small>YOUR PRIVATE WRITING STUDIO</small></div></div>
-        <div className="sidebar-heading"><span>YOUR LIBRARY</span><span>{novels.length}</span></div>
-        <input aria-label="Search novels" placeholder="Search your library..." value={search} onChange={(e) => setSearch(e.target.value)} />
-        <div className="novel-list">
-          {filtered.map((item) => (
-            <button key={item.id} className={`novel-item ${item.id === novelId ? "selected" : ""}`} onClick={() => {
-              if (item.id === novelId || !leaveEditor()) return;
-              setDirty(false); setNovelId(item.id); setChapterId(null);
-            }}>
-              <span className="book-icon">▤</span><span><b>{item.title}</b><small>{item.chapters.length} chapters</small></span>
-            </button>
-          ))}
-          {!loading && filtered.length === 0 && <p className="muted small">No projects found.</p>}
+  return <div className="app-shell" data-theme={theme}>
+    <nav className="nav"><button className="brand" onClick={() => navigate("library")}>◈ &nbsp; NOVEL ENGINE</button><div className="nav-links"><button onClick={() => navigate("library")}>MY LIBRARY</button><button onClick={() => setSettings(true)}>SETTINGS</button><button onClick={() => void toggleFullscreen()}>{fullscreen ? "EXIT FULL SCREEN" : "FULL SCREEN"}</button></div></nav>
+    {settings && <div className="settings-backdrop" onClick={() => setSettings(false)}><section role="dialog" aria-modal="true" aria-labelledby="settings-title" className="settings-panel" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Escape") setSettings(false); }}>
+      <div className="settings-header"><div><h2 id="settings-title">Settings</h2><p>Make your writing space your own.</p></div><button autoFocus className="settings-close" aria-label="Close settings" onClick={() => setSettings(false)}>×</button></div>
+      <label htmlFor="theme">APPEARANCE</label><select id="theme" value={theme} onChange={(event) => changeTheme(event.target.value as Theme)}>{themes.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select>
+      <p className="settings-hint">The selected theme applies throughout the app, including the writer and reader.</p>
+      <h3>WINDOW</h3><button className="button" onClick={() => void toggleFullscreen()}>{fullscreen ? "EXIT FULL SCREEN" : "ENTER FULL SCREEN"}</button><p className="settings-hint">Press F11 to toggle full screen at any time.</p>
+    </section></div>}
+    {error && <div className="error" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
+    {loading ? <div className="loading">Loading your library...</div>
+      : screen === "library" ? <main className="dashboard">
+        <section className="library-head"><div><h2>Your Novel Library</h2>{novels.length === 0 && <p>No projects yet. Start your first novel.</p>}</div>
+          <div className="library-controls"><input aria-label="Search novels" placeholder="Search your library..." value={search} onChange={(e) => setSearch(e.target.value)} /><label>SORT <select value={sort} onChange={(e) => setSort(e.target.value)}><option value="newest">Newest</option><option value="oldest">Oldest</option><option value="title-asc">Title A-Z</option><option value="title-desc">Title Z-A</option></select></label></div>
+        </section>
+        <div className="book-grid">
+          <button className="new-book" onClick={() => navigate("create")}><b>+</b><span>ADD NEW</span></button>
+          {filtered.map((item) => <button key={item.id} className="book-card" onClick={() => { setNovelId(item.id); navigate("project"); }}>
+            <Cover novel={item} /><span className="cover-genres">{item.genres?.map((genre) => <small key={genre}>{genre}</small>)}</span><span className="cover-label"><b>{item.title}</b><small>{item.chapters.length} chapters</small></span>
+          </button>)}
         </div>
-        <form className="new-novel" onSubmit={createNovel}>
-          <label htmlFor="novel-title">NEW PROJECT</label>
-          <input id="novel-title" placeholder="Your novel's title" value={newTitle} onChange={(e) => setNewTitle(e.target.value)} maxLength={500} required />
-          <button className="primary" type="submit">+ Create project</button>
-        </form>
-        <p className="local-note">● LOCAL LIBRARY<br /><span>Your work stays on this device.</span></p>
-      </aside>
-      <main className="main">
-        <header className="topbar"><span>WRITING STUDIO <span className="separator">/</span> {novel?.title ?? "LIBRARY"}</span><span className="pill">● &nbsp;LOCAL FIRST</span></header>
-        {error && <div className="error" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
-        {loading ? <div className="empty">Loading your library...</div> : !novel ? (
-          <div className="welcome">
-            <span className="eyebrow">YOUR STORY STARTS HERE</span>
-            <h1>A quieter place<br />to <em>create.</em></h1>
-            <p>A private writing space with an AI that runs on your own computer. Create a project to begin.</p>
-            <div className="welcome-cards">
-              <div><span>01</span><h3>Build your world</h3><p>Keep novels and chapters together in your local library.</p></div>
-              <div><span>02</span><h3>Find your words</h3><p>Draft, rewrite, and brainstorm with a local AI assistant.</p></div>
-              <div><span>03</span><h3>Keep it yours</h3><p>No account or cloud AI required for your writing.</p></div>
-            </div>
-            <p className="path">Library file: {libraryPath || "unavailable"}. Back it up to protect your work.</p>
-          </div>
-        ) : (
-          <div className="project">
-            <div className="chapter-sidebar">
-              <span className="eyebrow">PROJECT</span><h2>{novel.title}</h2>
-              <div className="chapter-head"><span>CHAPTERS</span><button onClick={createChapter} title="Add chapter">+</button></div>
-              {novel.chapters.map((item, index) => (
-                <button key={item.id} className={`chapter-item ${item.id === chapterId ? "selected" : ""}`} onClick={() => {
-                  if (item.id === chapterId || !leaveEditor()) return;
-                  setDirty(false); setChapterId(item.id);
-                }}><span>{String(index + 1).padStart(2, "0")}</span>{item.title}</button>
-              ))}
-              <button className="subtle danger" onClick={deleteNovel}>Delete project</button>
-            </div>
-            {chapter ? <ChapterEditor key={chapter.id} novel={novel} chapter={chapter} onRefresh={refresh} onDirty={setDirty} onBusy={setBusy} onError={setError} onDelete={deleteChapter} /> : (
-              <div className="empty"><span className="eyebrow">THE BLANK PAGE AWAITS</span><h2>Start your next chapter.</h2><p>Select a chapter or create a new one.</p><button className="primary" onClick={createChapter}>+ New chapter</button></div>
-            )}
-          </div>
-        )}
-      </main>
-    </div>
-  );
+        <p className="path">Library file: {libraryPath || "unavailable"}. Back it up while the app is closed.</p>
+      </main> : (screen === "create" || screen === "edit") ? <NovelForm key={screen === "edit" ? novel?.id : "new"} novel={screen === "edit" ? novel : undefined} onDirty={setDirty} onSave={saveNovel} onCancel={() => navigate(novel && screen === "edit" ? "project" : "library")} busy={busy} onError={setError} />
+      : screen === "project" && novel ? <main className="project-page">
+        <button className="back" onClick={() => navigate("library")}>← BACK TO LIBRARY</button>
+        <div className="project-hero"><div className="project-cover"><Cover novel={novel} /></div><div className="project-info"><h1>{novel.title}</h1><p className="muted">Your local project</p>
+          <div className="chips">{novel.genres?.map((item) => <span key={item}>{item}</span>)}{novel.mature && <span className="mature">18+</span>}</div>
+          {!!novel.tags?.length && <><h4>TAGS</h4><div className="chips">{novel.tags.map((item) => <span key={item}>{item}</span>)}</div></>}
+          {!!novel.warnings?.length && <><h4>CONTENT WARNINGS</h4><div className="chips warnings">{novel.warnings.map((item) => <span key={item}>{item}</span>)}</div></>}
+          <h4>SYNOPSIS</h4><p className="synopsis">{novel.synopsis || "No description provided. The mystery begins here."}</p>
+          <div className="project-actions">{novel.chapters.length > 0 && <button className="button" onClick={() => { setChapterId(novel.chapters[0].id); navigate("reader"); }}>READ STORY</button>}<button className="button light" onClick={createChapter} disabled={busy}>+ WRITE CHAPTER</button><button className="button" onClick={() => navigate("edit")}>EDIT PROJECT</button><button className="button danger" onClick={deleteNovel} disabled={busy}>DELETE PROJECT</button></div>
+        </div></div>
+        <section className="chapters"><div className="section-title"><div><h2>Chapters</h2><p>{novel.chapters.length} chapters in your story</p></div><button className="button" onClick={createChapter} disabled={busy}>+ NEW CHAPTER</button></div>
+          {novel.chapters.length === 0 && <p className="muted">No chapters yet. Start writing your story.</p>}
+          {novel.chapters.map((item, index) => <div className="chapter-row" key={item.id}><button className="chapter-open" onClick={() => { setChapterId(item.id); navigate("writer"); }}><span>{String(index + 1).padStart(2, "0")}</span><strong>{item.title}</strong></button><button className="delete-link" onClick={() => deleteChapter(item.id)} disabled={busy}>DELETE</button></div>)}
+        </section>
+      </main> : screen === "writer" && novel && chapter ? <ChapterEditor key={chapter.id} novel={novel} chapter={chapter} onRefresh={refresh} onDirty={setDirty} onBusy={setBusy} onError={setError} onBack={() => navigate("project")} onRead={() => navigate("reader")} onSettings={() => setSettings(true)} /> : screen === "reader" && novel && chapter ? <Reader key={chapter.id} novel={novel} chapter={chapter} onBack={() => navigate("project")} onEdit={() => navigate("writer")} onChapter={setChapterId} /> : <div className="loading">Project not found.</div>}
+  </div>;
 }
-
-type EditorProps = {
-  novel: Novel;
-  chapter: Chapter;
-  onRefresh: () => Promise<void>;
-  onDirty: (dirty: boolean) => void;
-  onBusy: (busy: boolean) => void;
-  onError: (error: string) => void;
-  onDelete: () => void;
-};
-
-function ChapterEditor({ novel, chapter, onRefresh, onDirty, onBusy, onError, onDelete }: EditorProps) {
-  const [title, setTitle] = useState(chapter.title);
-  const [note, setNote] = useState(chapter.note);
-  const [content, setContent] = useState(chapter.content);
-  const [saved, setSaved] = useState({ title: chapter.title, note: chapter.note, content: chapter.content });
-  const [saving, setSaving] = useState(false);
-  const [model, setModel] = useState(FAST);
-  const [installed, setInstalled] = useState<string[]>([]);
-  const [status, setStatus] = useState("Checking Ollama...");
-  const [action, setAction] = useState("Continue the story");
-  const [instruction, setInstruction] = useState("");
-  const [output, setOutput] = useState("");
-  const [generating, setGenerating] = useState(false);
-  const [cancelled, setCancelled] = useState(false);
-  const [toolbarTick, setToolbarTick] = useState(0);
-  const editor = useEditor({
-    extensions: [StarterKit],
-    content: chapter.content,
-    onUpdate: ({ editor }) => setContent(editor.getHTML()),
-    onTransaction: () => setToolbarTick((value) => value + 1),
-    editorProps: { attributes: { class: "editor-content", "aria-label": "Chapter text" } },
-  });
-  void toolbarTick;
-
-  const dirty = title !== saved.title || note !== saved.note || content !== saved.content;
-  useEffect(() => { onDirty(dirty); }, [dirty, onDirty]);
-  useEffect(() => api.onText((text) => setOutput((current) => current + text)), []);
-  useEffect(() => { editor?.setEditable(!saving); }, [editor, saving]);
-
-  const checkModels = useCallback(async () => {
-    try {
-      const models = await api.models();
-      setInstalled(models);
-      setStatus("Ollama connected");
-    } catch (err) {
-      setInstalled([]);
-      setStatus(`Ollama is not reachable: ${message(err)}. Start Ollama and try again.`);
-    }
-  }, []);
-  useEffect(() => { void checkModels(); }, [checkModels]);
-
-  async function save() {
-    setSaving(true);
-    onBusy(true);
-    onError("");
-    try {
-      const values = { title, content, note };
-      const result = await api.saveChapter(novel.id, chapter.id, values);
-      setSaved(result);
-      setTitle(result.title);
-      await onRefresh();
-    } catch (err) { onError(`Could not save chapter: ${message(err)}`); }
-    finally { setSaving(false); onBusy(false); }
-  }
-
-  async function runAI() {
-    if (!editor) return;
-    const text = editor.getText({ blockSeparator: "\n\n" });
-    const { from, to } = editor.state.selection;
-    const selected = editor.state.doc.textBetween(from, to, "\n");
-    const previousNotes = novel.chapters.slice(0, novel.chapters.findIndex((item) => item.id === chapter.id))
-      .filter((item) => item.note.trim()).map((item) => `${item.title}: ${item.note}`).join("\n").slice(-2000);
-    const prompt = [
-      `Novel: ${novel.title}\nChapter: ${title}`,
-      previousNotes ? `Previous chapter notes:\n${previousNotes}` : "",
-      note ? `Current chapter note:\n${note.slice(0, 2000)}` : "",
-      text ? `Recent chapter text:\n${text.slice(-6000)}` : "",
-      selected ? `Selected text:\n${selected.slice(0, 4000)}` : "",
-      `Task: ${action}.`,
-      instruction ? `Author instructions: ${instruction.slice(0, 4000)}` : "",
-      "Return the result directly, without an introduction.",
-    ].filter(Boolean).join("\n\n");
-    setOutput("");
-    setCancelled(false);
-    setGenerating(true);
-    onBusy(true);
-    onError("");
-    try {
-      await api.generate({ model, prompt });
-    } catch (err) {
-      const text = message(err);
-      if (!text.toLowerCase().includes("abort")) onError(`AI generation failed: ${text}`);
-    } finally {
-      setGenerating(false);
-      onBusy(false);
-    }
-  }
-
-  function insertOutput() {
-    if (!editor || !output.trim()) return;
-    const escaped = output.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    editor.chain().focus().insertContent(escaped.replace(/\n/g, "<br>")).run();
-  }
-
-  const hasModel = installed.some((name) => name === model || name === `${model}:latest`);
-  return (
-    <>
-      <section className="writing">
-        <div className="writing-top"><div><span className="eyebrow">CHAPTER EDITOR</span><input aria-label="Chapter title" className="chapter-title" value={title} onChange={(event) => setTitle(event.target.value)} maxLength={500} disabled={saving} /></div>
-          <div className="save-actions"><span className="muted small">{dirty ? "Unsaved changes" : "Saved"}</span><button className="subtle danger" onClick={onDelete} disabled={generating || saving}>Delete</button><button className="primary" onClick={save} disabled={!dirty || saving || generating}>{saving ? "Saving..." : "Save chapter"}</button></div>
-        </div>
-        <fieldset className="toolbar" disabled={saving}>
-          <button className={editor?.isActive("bold") ? "active" : ""} onClick={() => editor?.chain().focus().toggleBold().run()} title="Bold"><b>B</b></button>
-          <button className={editor?.isActive("italic") ? "active" : ""} onClick={() => editor?.chain().focus().toggleItalic().run()} title="Italic"><i>I</i></button>
-          <button className={editor?.isActive("heading", { level: 2 }) ? "active" : ""} onClick={() => editor?.chain().focus().toggleHeading({ level: 2 }).run()} title="Heading">H</button>
-          <button className={editor?.isActive("bulletList") ? "active" : ""} onClick={() => editor?.chain().focus().toggleBulletList().run()} title="Bullet list">☷</button>
-          <button className={editor?.isActive("blockquote") ? "active" : ""} onClick={() => editor?.chain().focus().toggleBlockquote().run()} title="Quote">❝</button>
-          <button onClick={() => editor?.chain().focus().undo().run()} title="Undo">↶</button>
-          <button onClick={() => editor?.chain().focus().redo().run()} title="Redo">↷</button>
-          <span className="word-count">{editor?.getText().trim().split(/\s+/).filter(Boolean).length ?? 0} words</span>
-        </fieldset>
-        <div className="editor-scroll"><EditorContent editor={editor} /></div>
-        <div className="note"><label htmlFor="chapter-note">CHAPTER MEMORY / AUTHOR NOTES</label><textarea id="chapter-note" placeholder="Characters, important events, or reminders for future chapters..." value={note} onChange={(event) => setNote(event.target.value)} maxLength={20000} disabled={saving} /><small>Earlier chapter notes are included as context when you generate.</small></div>
-      </section>
-      <aside className="assistant">
-        <span className="eyebrow">YOUR CREATIVE COMPANION</span><h2>AI Assistant <span>✦</span></h2>
-        <p className="muted">Ideas and prose, generated on this computer.</p>
-        <label htmlFor="model">MODEL</label>
-        <select id="model" value={model} onChange={(event) => setModel(event.target.value)} disabled={generating}>
-          <option value={FAST}>Fast · Qwen 3.5 4B</option><option value={QUALITY}>Quality · Qwen 3.5 9B</option>
-        </select>
-        <div className="status"><span>{status}</span><button className="link" onClick={() => void checkModels()}>Refresh</button></div>
-        {!hasModel && <div className="setup">Install <a href="https://ollama.com/download" target="_blank" rel="noreferrer">Ollama</a>, then run:<code>ollama pull {model}</code>Click Refresh when the download finishes.</div>}
-        <label htmlFor="action">WHAT WOULD YOU LIKE TO DO?</label>
-        <select id="action" value={action} onChange={(event) => setAction(event.target.value)} disabled={generating}>
-          <option>Continue the story</option><option>Rewrite and improve the selected text, or the recent chapter text if none is selected</option><option>Brainstorm ideas for what happens next</option><option>Improve dialogue in the selected text, or the recent chapter text if none is selected</option><option>Translate the selected text, or recent chapter text, into the language requested by the author</option><option>Summarize the recent chapter text for chapter memory</option>
-        </select>
-        <label htmlFor="instructions">AUTHOR INSTRUCTIONS <span className="optional">OPTIONAL</span></label>
-        <textarea id="instructions" placeholder="Describe the scene, style, or language..." value={instruction} onChange={(event) => setInstruction(event.target.value)} maxLength={4000} />
-        {generating ? <button className="secondary full" onClick={() => { setCancelled(true); void api.cancel().catch((err) => onError(message(err))); }}>Stop generation</button> : <button className="primary full" disabled={!hasModel || saving} onClick={() => void runAI()}>✦ Generate locally</button>}
-        <label htmlFor="ai-output">AI RESPONSE {generating ? " · GENERATING..." : cancelled ? " · STOPPED" : ""}</label>
-        <textarea id="ai-output" className="ai-output" value={output} onChange={(event) => setOutput(event.target.value)} placeholder="Your AI response will appear here..." />
-        <button className="secondary full" onClick={insertOutput} disabled={!output.trim() || generating || saving}>Insert at cursor</button>
-        <p className="disclaimer">AI can make mistakes. Review its output before adding it to your story.</p>
-      </aside>
-    </>
-  );
-}
-
-export default App;

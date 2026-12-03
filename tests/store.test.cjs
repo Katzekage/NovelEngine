@@ -42,3 +42,15 @@ test("malformed or unsupported library is not silently replaced", async (t) => {
   await assert.rejects(store.createNovel("Test"), /unsupported format/);
   assert.equal(await fs.readFile(store.file, "utf8"), '{"version":2,"novels":[]}');
 });
+
+test("project metadata is validated, saved, and old libraries remain usable", async (t) => {
+  const store = await setup(t);
+  const original = { version: 1, novels: [{ id: "old", title: "Old", createdAt: "2020", updatedAt: "2020", chapters: [] }] };
+  await fs.writeFile(store.file, JSON.stringify(original));
+  const details = { title: "Edited", synopsis: "A story", cover: "data:image/png;base64,AAAA", genres: ["Mystery"], tags: ["MAGIC"], warnings: ["Graphic Violence"], mature: true };
+  await store.updateNovel("old", details);
+  assert.deepEqual((await store.list()).novels[0], { ...original.novels[0], ...details, updatedAt: (await store.list()).novels[0].updatedAt });
+  await assert.rejects(store.updateNovel("old", { ...details, cover: "https://example.com/image.png" }), /local PNG/);
+  await assert.rejects(store.updateNovel("old", { ...details, genres: ["1", "2", "3", "4"] }), /at most 3/);
+  assert.equal((await store.list()).novels[0].title, "Edited");
+});

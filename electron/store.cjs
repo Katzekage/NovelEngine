@@ -16,6 +16,27 @@ function optionalText(value, label, max) {
   return value;
 }
 
+function novelDetails(values) {
+  const list = (value, label, limit) => {
+    if (!Array.isArray(value) || value.length > limit) throw new Error(`${label} must contain at most ${limit} entries.`);
+    return value.map((item) => requireText(item, label, 80));
+  };
+  const cover = optionalText(values?.cover, "Cover", 3_000_000);
+  if (cover && !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(cover)) {
+    throw new Error("Cover must be a local PNG, JPEG, or WebP image.");
+  }
+  if (typeof values?.mature !== "boolean") throw new Error("Invalid mature content setting.");
+  return {
+    title: requireText(values?.title, "Title"),
+    synopsis: optionalText(values?.synopsis, "Synopsis", 50000),
+    cover,
+    genres: list(values?.genres, "Genres", 3),
+    tags: list(values?.tags, "Tags", 10),
+    warnings: list(values?.warnings, "Warnings", 10),
+    mature: values.mature,
+  };
+}
+
 function createStore(directory) {
   const file = path.join(directory, "library.json");
   let queue = Promise.resolve();
@@ -69,8 +90,16 @@ function createStore(directory) {
     list: () => queue.then(read),
     createNovel: (title) => update((data) => {
       const now = new Date().toISOString();
-      const novel = { id: randomUUID(), title: requireText(title, "Title"), createdAt: now, updatedAt: now, chapters: [] };
+      const details = typeof title === "string"
+        ? novelDetails({ title, synopsis: "", cover: "", genres: [], tags: [], warnings: [], mature: false })
+        : novelDetails(title);
+      const novel = { id: randomUUID(), ...details, createdAt: now, updatedAt: now, chapters: [] };
       data.novels.unshift(novel);
+      return novel;
+    }),
+    updateNovel: (id, values) => update((data) => {
+      const novel = novelById(data, id);
+      Object.assign(novel, novelDetails(values), { updatedAt: new Date().toISOString() });
       return novel;
     }),
     deleteNovel: (id) => update((data) => {

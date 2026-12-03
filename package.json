@@ -7,12 +7,17 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "desktop": "npm run build && electron .",
+    "package:windows": "npm run build && electron-builder --win portable --arm64 --publish never",
     "build": "tsc --noEmit && vite build",
     "test": "node --test tests/*.test.cjs",
     "test:desktop": "npm run build && node tests/desktop.cjs",
     "benchmark": "node scripts/benchmark.cjs"
   },
   "dependencies": {
+    "@tiptap/extension-color": "^3.20.4",
+    "@tiptap/extension-highlight": "^3.20.4",
+    "@tiptap/extension-text-align": "^3.20.4",
+    "@tiptap/extension-text-style": "^3.20.4",
     "@tiptap/react": "^3.20.4",
     "@tiptap/starter-kit": "^3.20.4",
     "react": "^19.2.3",
@@ -23,8 +28,26 @@
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^4.7.0",
     "electron": "^45.6.1",
+    "electron-builder": "^26.0.12",
     "playwright-core": "^1.56.1",
     "typescript": "^5.9.3",
     "vite": "^6.4.1"
+  },
+  "build": {
+    "appId": "com.novelengine.writer",
+    "productName": "Novel Engine",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json",
+      "!**/node_modules/**/*"
+    ],
+    "win": {
+      "signAndEditExecutable": false,
+      "artifactName": "NovelEngine-${version}-${arch}.${ext}"
+    }
   }
 }

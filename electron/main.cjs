@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu } = require("electron");
 const path = require("node:path");
 const { createStore } = require("./store.cjs");
 const { getModels, generate } = require("./ai.cjs");
@@ -6,6 +6,10 @@ const { getModels, generate } = require("./ai.cjs");
 let mainWindow;
 let store;
 let activeGeneration;
+
+if (!app.commandLine.hasSwitch("user-data-dir")) {
+  app.setPath("userData", path.join(app.getPath("appData"), "novel-engine"));
+}
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -15,6 +19,8 @@ function createWindow() {
     minHeight: 650,
     backgroundColor: "#0c0b10",
     title: "Novel Engine",
+    fullscreen: true,
+    autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -22,6 +28,8 @@ function createWindow() {
       sandbox: true,
     },
   });
+  mainWindow.on("enter-full-screen", () => mainWindow?.webContents.send("window:fullscreen", true));
+  mainWindow.on("leave-full-screen", () => mainWindow?.webContents.send("window:fullscreen", false));
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url === "https://ollama.com/download") void shell.openExternal(url);
     return { action: "deny" };
@@ -40,14 +48,21 @@ function handle(channel, callback) {
 }
 
 app.whenReady().then(() => {
+  Menu.setApplicationMenu(null);
   store = createStore(app.getPath("userData"));
   handle("library:list", () => store.list());
   handle("library:createNovel", (title) => store.createNovel(title));
+  handle("library:updateNovel", (id, values) => store.updateNovel(id, values));
   handle("library:deleteNovel", (id) => store.deleteNovel(id));
   handle("library:createChapter", (novelId) => store.createChapter(novelId));
   handle("library:saveChapter", (novelId, chapterId, values) => store.saveChapter(novelId, chapterId, values));
   handle("library:deleteChapter", (novelId, chapterId) => store.deleteChapter(novelId, chapterId));
   handle("library:path", () => store.file);
+  handle("window:fullscreen", () => mainWindow.isFullScreen());
+  handle("window:setFullscreen", (value) => {
+    if (typeof value !== "boolean") throw new Error("Invalid full-screen setting.");
+    mainWindow.setFullScreen(value);
+  });
   handle("ai:models", () => getModels());
   handle("ai:cancel", () => activeGeneration?.abort());
   handle("ai:generate", async ({ model, prompt }) => {
